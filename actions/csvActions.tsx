@@ -406,7 +406,7 @@ async function loadCombinedListingsEnabledSet(mappingIds: string[]): Promise<Set
 }
 
 const COMBINED_MAX_SEATS = 8;
-const COMBINED_FACE_PREMIUM = 0.15; // 15% over face
+const COMBINED_COST_PREMIUM = 0.15; // 15% over taxed cost
 
 // Parse the comma-separated seat string on a CsvRow into a sorted array
 // of integer seat numbers. Non-numeric tokens are skipped. Returns []
@@ -450,27 +450,35 @@ export function deterministicCombinedId(componentIds: string[], combinedQty: num
 }
 
 // Build the synthetic combined listing for a run of contiguous components.
-// Priced at (Σ qty_i × face_price_i) × 1.15 / combined_qty so a single
-// sale of the bundle recoups every component's face + 15% premium.
+// Priced at (Σ qty_i × taxed_cost_i) × 1.15 / combined_qty so a single
+// sale of the bundle recoups what every component cost us + 15%.
+// (Face price sits ~20% under taxed cost once fees are in, so pricing off
+// face sold most bundles below cost.) A run made only of STANDARD listings
+// is not bundled; at least one component must be resale.
 // custom_split is set to combinedQty (unsplittable), which then makes
 // the synthetic itself eligible for cover-listings if that's enabled.
 function buildCombinedFromComponents(components: CsvRow[]): CsvRow | null {
   if (components.length < 2) return null;
   const combinedQty = components.reduce((s, c) => s + Number(c.quantity || 0), 0);
   if (combinedQty < 2 || combinedQty > COMBINED_MAX_SEATS) return null;
+  if (components.every((c) => /STANDARD/i.test(c.tags || ''))) return null;
   let totalFace = 0;
+  let totalCost = 0;
   const seatNums: number[] = [];
   const ids: string[] = [];
   for (const c of components) {
     const q = Number(c.quantity || 0);
     const fp = Number(c.face_price || 0);
-    if (!Number.isFinite(fp) || fp <= 0) return null;
-    totalFace += q * fp;
+    const tc = Number(c.taxed_cost || c.cost || 0);
+    if (!Number.isFinite(tc) || tc <= 0) return null;
+    totalFace += q * (Number.isFinite(fp) && fp > 0 ? fp : 0);
+    totalCost += q * tc;
     for (const s of parseSeatNumbers(c.seats)) seatNums.push(s);
     ids.push(String(c.inventory_id));
   }
   seatNums.sort((a, b) => a - b);
-  const listPrice = Math.round((totalFace * (1 + COMBINED_FACE_PREMIUM) / combinedQty) * 100) / 100;
+  const perSeatCost = Math.round((totalCost / combinedQty) * 100) / 100;
+  const listPrice = Math.round((totalCost * (1 + COMBINED_COST_PREMIUM) / combinedQty) * 100) / 100;
   const base = components[0];
   return {
     ...base,
@@ -481,6 +489,8 @@ function buildCombinedFromComponents(components: CsvRow[]): CsvRow | null {
     split_type: 'CUSTOM',
     list_price: listPrice,
     face_price: Math.round((totalFace / combinedQty) * 100) / 100,
+    taxed_cost: perSeatCost,
+    cost: perSeatCost,
   };
 }
 
@@ -1245,8 +1255,8 @@ export async function generateInventoryCsv(eventUpdateFilterMinutes: number = 0)
       // Combined-listings expansion: fires for events opted in via
       // ExclusionRules.combinedListings.enabled=true. Within (event,
       // section, row), for every contiguous seat run of 2+ listings,
-      // appends a synthetic bundle listing priced at face × 1.15 /
-      // combined_qty. Synthetic ids are derived from the sorted
+      // appends a synthetic bundle listing priced at taxed cost × 1.15 /
+      // combined_qty (runs of only STANDARD listings are skipped). Synthetic ids are derived from the sorted
       // component ids, so any component change on the next scrape drops
       // the synthetic. Runs before cover-listings so a synthetic bundle
       // can then be cover-expanded.

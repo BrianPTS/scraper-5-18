@@ -51,7 +51,8 @@ const exclusionRulesSchema = new mongoose.Schema({
   // sub-run capped at 8 seats). Originals stay unchanged. Synthetic id
   // is derived from the sorted component ids, so any component change on
   // the next scrape vanishes the synthetic. Priced at total component
-  // face × 1.15 / combined_qty so a single sale recoups every face + 15%.
+  // taxed cost × 1.15 / combined_qty so a single sale recoups every
+  // component's cost + 15%. Runs made only of STANDARD listings are skipped.
   combinedListings: {
     enabled: { type: Boolean, default: false },
   },
