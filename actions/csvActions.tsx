@@ -412,9 +412,16 @@ async function loadCombinedListingsSettings(mappingIds: string[]): Promise<Map<s
 export type SoldInfo = {
   inventoryIds: Set<string>;
   ranges: Map<string, Array<[number, number]>>; // "event|section|row" -> [low, high]
+  // Seat ranges of orders placed on a BUNDLE. The single listings holding
+  // those seats are pulled from the CSV too, so the same seats can't sell
+  // twice before the next scrape catches up.
+  bundleRanges?: Map<string, Array<[number, number]>>;
 };
+
+// Bundle ids are "<10-digit hash>8<2-digit qty>" (deterministicCombinedId).
+const COMBINED_ID_RE = /^\d{10}8\d{2}$/;
 async function loadSoldForCombined(mappingIds: string[]): Promise<SoldInfo> {
-  const sold: SoldInfo = { inventoryIds: new Set(), ranges: new Map() };
+  const sold: SoldInfo = { inventoryIds: new Set(), ranges: new Map(), bundleRanges: new Map() };
   if (mappingIds.length === 0) return sold;
   try {
     const orders = await Order.find(
@@ -426,9 +433,15 @@ async function loadSoldForCombined(mappingIds: string[]): Promise<SoldInfo> {
       const lo = Number(o.low_seat), hi = Number(o.high_seat);
       if (o.section && o.row && o.low_seat != null && o.high_seat != null && Number.isFinite(lo) && Number.isFinite(hi)) {
         const key = `${o.pos_event_id}|${o.section}|${o.row}`;
+        const range: [number, number] = [Math.min(lo, hi), Math.max(lo, hi)];
         const arr = sold.ranges.get(key) || [];
-        arr.push([Math.min(lo, hi), Math.max(lo, hi)]);
+        arr.push(range);
         sold.ranges.set(key, arr);
+        if (COMBINED_ID_RE.test(String(o.pos_inventory_id || ''))) {
+          const b = sold.bundleRanges!.get(key) || [];
+          b.push(range);
+          sold.bundleRanges!.set(key, b);
+        }
       }
     }
   } catch (error) {
@@ -606,8 +619,8 @@ export function applyCombinedListingsExpansion(
   records: CsvRow[],
   settings: Map<string, number>, // mapping_id -> bundle extra markup %
   sold: SoldInfo = { inventoryIds: new Set(), ranges: new Map() },
-): { records: CsvRow[]; added: number; blockedComponents: number } {
-  if (settings.size === 0) return { records, added: 0, blockedComponents: 0 };
+): { records: CsvRow[]; added: number; blockedComponents: number; pulledOriginals: number } {
+  if (settings.size === 0) return { records, added: 0, blockedComponents: 0, pulledOriginals: 0 };
   type Item = { row: CsvRow; seats: number[] };
   const groups = new Map<string, Item[]>();
   for (const r of records) {
@@ -620,7 +633,21 @@ export function applyCombinedListingsExpansion(
     arr.push({ row: r, seats });
   }
 
-  const out: CsvRow[] = [...records];
+  // Single listings to pull from the CSV because a bundle holding their
+  // seats has sold (found by the bundle's id or by the order's seat range).
+  const pull = new Set<CsvRow>();
+  const bundleRanges = sold.bundleRanges || new Map<string, Array<[number, number]>>();
+  if (bundleRanges.size > 0) {
+    for (const r of records) {
+      if (!settings.has(r.event_id)) continue;
+      const rs = bundleRanges.get(`${r.event_id}|${r.section}|${r.row}`);
+      if (!rs) continue;
+      const seats = parseSeatNumbers(r.seats);
+      if (rs.some(([lo, hi]) => seats.some((n) => n >= lo && n <= hi))) pull.add(r);
+    }
+  }
+
+  const out: CsvRow[] = [];
   let added = 0;
   let blockedComponents = 0;
   const emitted = new Set<string>();
@@ -634,7 +661,7 @@ export function applyCombinedListingsExpansion(
       for (const run of enumerateContiguousRuns(all)) {
         const b = buildCombinedFromComponents(run, extraPct);
         if (b && sold.inventoryIds.has(String(b.inventory_id))) {
-          for (const c of run) soldIds.add(String(c.inventory_id));
+          for (const c of run) { soldIds.add(String(c.inventory_id)); pull.add(c); }
         }
       }
     }
@@ -657,7 +684,8 @@ export function applyCombinedListingsExpansion(
       added++;
     }
   }
-  return { records: out, added, blockedComponents };
+  const kept = pull.size ? records.filter((r) => !pull.has(r)) : records;
+  return { records: [...kept, ...out], added, blockedComponents, pulledOriginals: pull.size };
 }
 
 // Rank a row label from front to back based on the label itself.
@@ -1368,10 +1396,10 @@ export async function generateInventoryCsv(eventUpdateFilterMinutes: number = 0)
       if (combinedSettings.size > 0) {
         const beforeCmb = filteredRecords.length;
         const soldForCombined = await loadSoldForCombined([...combinedSettings.keys()]);
-        const { records: withCombined, added, blockedComponents } =
+        const { records: withCombined, added, blockedComponents, pulledOriginals } =
           applyCombinedListingsExpansion(filteredRecords, combinedSettings, soldForCombined);
         filteredRecords = withCombined;
-        console.log(`[CSV] Combined-listings expansion: ${combinedSettings.size} events opted in, added ${added} synthetic bundles to ${beforeCmb} originals (${blockedComponents} sold listings kept out of bundles)`);
+        console.log(`[CSV] Combined-listings expansion: ${combinedSettings.size} events opted in, added ${added} synthetic bundles to ${beforeCmb} originals (${blockedComponents} sold listings kept out of bundles, ${pulledOriginals} listings pulled because a bundle holding their seats sold)`);
       }
 
       // Cover-listings expansion: fires for events opted in via
