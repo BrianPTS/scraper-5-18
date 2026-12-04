@@ -26,6 +26,7 @@ interface EventData {
   standardMarkupAdjustment?: number;
   resaleMarkupAdjustment?: number;
   brokerMarkupAdjustment?: number;
+  bundleMarkupAdjustment?: number;
   standardQty?: number;
   resaleQty?: number;
   standardRows?: number;
@@ -430,6 +431,7 @@ export default async function EventsTableServerSide({ searchParams }: PageProps)
                             const stdAdj = event.standardMarkupAdjustment ?? 0;
                             const resAdj = event.resaleMarkupAdjustment ?? 0;
                             const brkAdj = event.brokerMarkupAdjustment ?? 0;
+                            const bndAdj = event.bundleMarkupAdjustment ?? 5;
                             return (
                               <div className="flex items-center gap-1">
                                 <span className={`inline-flex items-center text-[10px] font-semibold px-1.5 py-0.5 rounded border tabular-nums ${
@@ -452,6 +454,13 @@ export default async function EventsTableServerSide({ searchParams }: PageProps)
                                   : 'border-gray-200 bg-white text-gray-400'
                                 }`}>
                                   <span className="mr-0.5 opacity-50 text-[9px]">B</span>{brkAdj > 0 ? '+' : ''}{brkAdj}%
+                                </span>
+                                <span title="Bundle: extra on top of each piece's own markup" className={`inline-flex items-center text-[10px] font-semibold px-1.5 py-0.5 rounded border tabular-nums ${
+                                  bndAdj > 0 ? 'border-violet-200 bg-violet-50 text-violet-600'
+                                  : bndAdj < 0 ? 'border-sky-200 bg-sky-50 text-sky-700'
+                                  : 'border-gray-200 bg-white text-gray-400'
+                                }`}>
+                                  <span className="mr-0.5 opacity-50 text-[9px]">Bu</span>{bndAdj > 0 ? '+' : ''}{bndAdj}%
                                 </span>
                               </div>
                             );
@@ -590,6 +599,7 @@ export default async function EventsTableServerSide({ searchParams }: PageProps)
                             const stdAdj = event.standardMarkupAdjustment ?? 0;
                             const resAdj = event.resaleMarkupAdjustment ?? 0;
                             const brkAdj = event.brokerMarkupAdjustment ?? 0;
+                            const bndAdj = event.bundleMarkupAdjustment ?? 5;
                             return (
                               <div className="flex items-center gap-1">
                                 <span className={`inline-flex items-center text-[10px] font-semibold px-1.5 py-0.5 rounded border tabular-nums ${
@@ -612,6 +622,13 @@ export default async function EventsTableServerSide({ searchParams }: PageProps)
                                   : 'border-gray-200 bg-white text-gray-400'
                                 }`}>
                                   <span className="mr-0.5 opacity-50 text-[9px]">B</span>{brkAdj > 0 ? '+' : ''}{brkAdj}%
+                                </span>
+                                <span title="Bundle: extra on top of each piece's own markup" className={`inline-flex items-center text-[10px] font-semibold px-1.5 py-0.5 rounded border tabular-nums ${
+                                  bndAdj > 0 ? 'border-violet-200 bg-violet-50 text-violet-600'
+                                  : bndAdj < 0 ? 'border-sky-200 bg-sky-50 text-sky-700'
+                                  : 'border-gray-200 bg-white text-gray-400'
+                                }`}>
+                                  <span className="mr-0.5 opacity-50 text-[9px]">Bu</span>{bndAdj > 0 ? '+' : ''}{bndAdj}%
                                 </span>
                               </div>
                             );

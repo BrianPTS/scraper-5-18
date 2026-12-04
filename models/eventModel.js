@@ -62,6 +62,10 @@ const eventSchema = new mongoose.Schema(
       type: Number,
       default: 0, // +/- offset on top of scraper default for BROKER resale tickets (tag includes "broker")
     },
+    bundleMarkupAdjustment: {
+      type: Number,
+      default: 5, // extra % a combined bundle adds on top of each piece's own markup (standard / fan / broker)
+    },
     includeStandardSeats: {
       type: Boolean,
       default: true, // Include STANDARD seats in CSV export

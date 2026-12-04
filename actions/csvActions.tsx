@@ -294,7 +294,7 @@ async function loadCoverListingsEnabledSet(mappingIds: string[]): Promise<Set<st
 //   Q=7  → [3, 5]           (leaves 4 or 2)
 //   Q=8  → [2, 4, 6]        (leaves 6/4/2)
 //   Q=13 → [3, 5, 7, 9, 11] (leaves 10/8/6/4/2)
-export function coverSizesFor(q: number): number[] {
+function coverSizesFor(q: number): number[] {
   if (!Number.isFinite(q) || q < 4) return [];
   const out: number[] = [];
   const startParity = q % 2; // 0 for even Q, 1 for odd Q
@@ -309,7 +309,7 @@ export function coverSizesFor(q: number): number[] {
 // (String(coverSize)), inventory_id (deterministic parent-derived),
 // list_price (priced so a single sale of coverSize fully covers the
 // pack's total cost). Returns [] if the row isn't eligible.
-export function buildCoverSiblings(parent: CsvRow): CsvRow[] {
+function buildCoverSiblings(parent: CsvRow): CsvRow[] {
   const q = Number(parent.quantity);
   if (!Number.isFinite(q) || q < 4) return [];
   // Only expand when the pack is genuinely unsplittable — custom_split
@@ -346,7 +346,7 @@ export function buildCoverSiblings(parent: CsvRow): CsvRow[] {
 // Parent inventory_ids are already numeric (10-digit generated); a
 // suffix chunk keeps the value integer-typed for downstream systems
 // that require it.
-export function deterministicCoverId(parentId: string, coverSize: number): string {
+function deterministicCoverId(parentId: string, coverSize: number): string {
   const suffix = String(coverSize).padStart(2, '0');
   return `${parentId}9${suffix}`;
 }
@@ -356,7 +356,7 @@ export function deterministicCoverId(parentId: string, coverSize: number): strin
 // unchanged). Records for events not in enabledMappingIds pass through
 // untouched. Returns { records, added } so callers can log/track the
 // number of siblings introduced.
-export function applyCoverListingsExpansion(
+function applyCoverListingsExpansion(
   records: CsvRow[],
   enabledMappingIds: Set<string>,
 ): { records: CsvRow[]; added: number } {
@@ -377,26 +377,33 @@ export function applyCoverListingsExpansion(
 
 // Load the per-event "combined-listings" enable set.
 // Default extra markup (percentage points) a bundle carries on top of each
-// component's own markup, when the event's rule doesn't set one.
+// component's own markup, when the event has no bundleMarkupAdjustment.
 const COMBINED_DEFAULT_EXTRA_PCT = 5;
 
-// mapping_id -> bundle extra markup % for every event with combined-listings on.
+// mapping_id -> bundle extra markup % (Event.bundleMarkupAdjustment, set on the
+// event's Price Markup panel) for every event with combined-listings on.
 async function loadCombinedListingsSettings(mappingIds: string[]): Promise<Map<string, number>> {
   const out = new Map<string, number>();
   if (mappingIds.length === 0) return out;
   try {
-    const events = await Event.find({ mapping_id: { $in: mappingIds } }, { _id: 1, mapping_id: 1 }).lean();
+    const events = await Event.find(
+      { mapping_id: { $in: mappingIds } }, { _id: 1, mapping_id: 1, bundleMarkupAdjustment: 1 }
+    ).lean();
     const byOid = new Map<string, string>();
-    for (const e of events as Array<{ _id: unknown; mapping_id: string }>) byOid.set(String(e._id), e.mapping_id);
+    const extraByMid = new Map<string, unknown>();
+    for (const e of events as unknown as Array<{ _id: unknown; mapping_id: string; bundleMarkupAdjustment?: unknown }>) {
+      byOid.set(String(e._id), e.mapping_id);
+      extraByMid.set(e.mapping_id, e.bundleMarkupAdjustment);
+    }
     if (byOid.size === 0) return out;
     const rules = await ExclusionRules.find(
       { eventId: { $in: [...byOid.keys()] }, isActive: true, 'combinedListings.enabled': true },
-      { eventId: 1, 'combinedListings.extraMarkupPct': 1 }
+      { eventId: 1 }
     ).lean();
-    for (const rule of rules as Array<{ eventId: string; combinedListings?: { extraMarkupPct?: number } }>) {
+    for (const rule of rules as unknown as Array<{ eventId: string }>) {
       const mid = byOid.get(String(rule.eventId));
       if (!mid) continue;
-      const x = rule.combinedListings?.extraMarkupPct;
+      const x = extraByMid.get(mid);
       out.set(mid, typeof x === 'number' && Number.isFinite(x) ? x : COMBINED_DEFAULT_EXTRA_PCT);
     }
   } catch (error) {
@@ -409,7 +416,7 @@ async function loadCombinedListingsSettings(mappingIds: string[]): Promise<Map<s
 // not rejected/cancelled). A bundle may not include a listing that has sold,
 // that has any seat inside a sold order's seat range, or that was part of a
 // bundle that sold.
-export type SoldInfo = {
+type SoldInfo = {
   inventoryIds: Set<string>;
   ranges: Map<string, Array<[number, number]>>; // "event|section|row" -> [low, high]
   // Seat ranges of orders placed on a BUNDLE. The single listings holding
@@ -428,7 +435,7 @@ async function loadSoldForCombined(mappingIds: string[]): Promise<SoldInfo> {
       { pos_event_id: { $in: mappingIds }, status: { $not: /reject|cancel|void|refund/i } },
       { pos_event_id: 1, pos_inventory_id: 1, section: 1, row: 1, low_seat: 1, high_seat: 1 }
     ).lean();
-    for (const o of orders as Array<Record<string, unknown>>) {
+    for (const o of orders as unknown as Array<Record<string, unknown>>) {
       if (o.pos_inventory_id) sold.inventoryIds.add(String(o.pos_inventory_id));
       const lo = Number(o.low_seat), hi = Number(o.high_seat);
       if (o.section && o.row && o.low_seat != null && o.high_seat != null && Number.isFinite(lo) && Number.isFinite(hi)) {
@@ -489,7 +496,7 @@ const COMBINED_MAX_SEATS = 8;
 // Parse the comma-separated seat string on a CsvRow into a sorted array
 // of integer seat numbers. Non-numeric tokens are skipped. Returns []
 // if nothing parses — that row is then ineligible for combining.
-export function parseSeatNumbers(seats: string | null | undefined): number[] {
+function parseSeatNumbers(seats: string | null | undefined): number[] {
   if (!seats) return [];
   const out: number[] = [];
   for (const tok of String(seats).split(',')) {
@@ -514,7 +521,7 @@ function isOwnRunContiguous(seats: number[]): boolean {
 // scrapes: same components → same id, so Automatiq updates in place.
 // Format: "<hash>8<combinedQty:02d>" — the "8" separator marks these
 // as combined-listing ids (covers use "9" separator).
-export function deterministicCombinedId(componentIds: string[], combinedQty: number): string {
+function deterministicCombinedId(componentIds: string[], combinedQty: number): string {
   const sorted = [...componentIds].sort();
   // FNV-1a 32-bit, plenty of range for our id count and no crypto import.
   let h = 2166136261 >>> 0;
@@ -536,7 +543,7 @@ export function deterministicCombinedId(componentIds: string[], combinedQty: num
 // component must be resale. custom_split is set to combinedQty
 // (unsplittable), which then makes the synthetic itself eligible for
 // cover-listings if that's enabled.
-export function buildCombinedFromComponents(components: CsvRow[], extraPct = COMBINED_DEFAULT_EXTRA_PCT): CsvRow | null {
+function buildCombinedFromComponents(components: CsvRow[], extraPct = COMBINED_DEFAULT_EXTRA_PCT): CsvRow | null {
   if (components.length < 2) return null;
   const combinedQty = components.reduce((s, c) => s + Number(c.quantity || 0), 0);
   if (combinedQty < 2 || combinedQty > COMBINED_MAX_SEATS) return null;
@@ -615,7 +622,7 @@ function enumerateContiguousRuns(sorted: { row: CsvRow; seats: number[] }[]): Cs
 // sold, is left out of every bundle. Bundles are rebuilt from scratch each
 // CSV, so the bundles that held it disappear and the listings still for
 // sale around it are re-bundled into new ones (new ids).
-export function applyCombinedListingsExpansion(
+function applyCombinedListingsExpansion(
   records: CsvRow[],
   settings: Map<string, number>, // mapping_id -> bundle extra markup %
   sold: SoldInfo = { inventoryIds: new Set(), ranges: new Map() },
@@ -722,7 +729,7 @@ function normRow(r: string | null | undefined): string {
   return (r || '').trim().toUpperCase();
 }
 
-export function lookupVenueRank(
+function lookupVenueRank(
   index: VenueRowIndex | null | undefined,
   eventId: string | null | undefined,
   section: string | null | undefined,
@@ -764,7 +771,7 @@ export async function loadVenueRowIndex(records: CsvRow[]): Promise<VenueRowInde
   return index;
 }
 
-export function rankRowLabel(row: string | null | undefined): RowRank | null {
+function rankRowLabel(row: string | null | undefined): RowRank | null {
   if (row == null) return null;
   const s = String(row).trim();
   if (!s) return null;
@@ -807,7 +814,7 @@ export function rankRowLabel(row: string | null | undefined): RowRank | null {
 // markup. Tier isolation prevents any cross-tier domination.
 // Records for events NOT in enabledMappingIds pass through untouched.
 // GA/parking/lawn (no rankable row) also pass through.
-export function applyDominatedListingsFilter(
+function applyDominatedListingsFilter(
   records: CsvRow[],
   enabledMappingIds: Set<string>,
   venueIndex: VenueRowIndex | null = null,
@@ -912,7 +919,7 @@ export function applyDominatedListingsFilter(
 // unfulfillable orders. The scraper stamps every new standard listing
 // with provisionalUntil = firstSeenAt + 30 min. This filter drops
 // rows whose provisionalUntil is still in the future.
-export function isStandardHoldActive(record: CsvRow, now: number = Date.now()): boolean {
+function isStandardHoldActive(record: CsvRow, now: number = Date.now()): boolean {
   const pu = record.provisionalUntil;
   if (!pu) return false;
   const t = typeof pu === 'string' || pu instanceof Date ? new Date(pu).getTime() : NaN;

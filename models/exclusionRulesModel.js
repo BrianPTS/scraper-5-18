@@ -50,14 +50,13 @@ const exclusionRulesSchema = new mongoose.Schema({
   // emit synthetic listings that concatenate the components (every k-way
   // sub-run capped at 8 seats). Originals stay unchanged. Priced from cost:
   // each component at its own ticket-type markup (priceIncreasePercentage +
-  // standard/resale/broker adjustment) plus extraMarkupPct points for the
-  // bundle. Runs made only of STANDARD listings are skipped. Sold seats
+  // standard/resale/broker adjustment) plus the event's
+  // bundleMarkupAdjustment (Event model, Price Markup panel) for the bundle. Runs made only of STANDARD listings are skipped. Sold seats
   // (synced orders) are kept out of bundles; the bundle id covers every
   // component id and seat, so a sale delists the bundle and the rest is
   // re-bundled under a new id.
   combinedListings: {
     enabled: { type: Boolean, default: false },
-    extraMarkupPct: { type: Number, default: 5 },
   },
   isActive: {
     type: Boolean,

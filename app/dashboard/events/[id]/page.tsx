@@ -32,6 +32,7 @@ interface EventType {
   standardMarkupAdjustment?: number;
   resaleMarkupAdjustment?: number;
   brokerMarkupAdjustment?: number;
+  bundleMarkupAdjustment?: number;
   includeStandardSeats?: boolean;
   includeResaleSeats?: boolean;
   Last_Updated?: string;
@@ -78,6 +79,7 @@ export default async function EventDetailsPage({ params }: EventDetailsProps) {
   const stdAdj = event.standardMarkupAdjustment ?? 0;
   const resAdj = event.resaleMarkupAdjustment ?? 0;
   const brkAdj = event.brokerMarkupAdjustment ?? 0;
+  const bndAdj = event.bundleMarkupAdjustment ?? 5;
 
   const inventoryCounts = await inventoryPromise;
   const mid = event.mapping_id;
@@ -334,6 +336,7 @@ export default async function EventDetailsPage({ params }: EventDetailsProps) {
             initialStandardAdj={stdAdj}
             initialResaleAdj={resAdj}
             initialBrokerAdj={brkAdj}
+            initialBundleAdj={bndAdj}
           />
         </div>
       </div>

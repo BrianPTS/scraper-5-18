@@ -11,6 +11,7 @@ interface Props {
   initialStandardAdj?: number;
   initialResaleAdj?: number;
   initialBrokerAdj?: number;
+  initialBundleAdj?: number;
 }
 
 const PRESETS = [0, 5, 10, 15, 20, 25, 30, 40, 50];
@@ -22,12 +23,14 @@ function AdjRow({
   defaultPct,
   onChange,
   disabled,
+  effectiveText,
 }: {
   label: string;
   adj: number;
   defaultPct: number;
   onChange: (v: number) => void;
   disabled?: boolean;
+  effectiveText?: string;
 }) {
   const effective = defaultPct + adj;
   const adjColor = adj > 0 ? 'text-red-600 font-bold' : adj < 0 ? 'text-blue-600 font-bold' : 'text-slate-400';
@@ -36,7 +39,9 @@ function AdjRow({
     <div className="flex items-center justify-between gap-3 py-2">
       <div className="min-w-0">
         <p className="text-xs font-semibold text-slate-500 uppercase tracking-wide">{label}</p>
-        <p className="text-[11px] text-slate-400">Effective: <span className={effColor}>{effective > 0 ? '+' : ''}{effective}%</span></p>
+        {effectiveText
+          ? <p className="text-[11px] text-slate-400">{effectiveText}</p>
+          : <p className="text-[11px] text-slate-400">Effective: <span className={effColor}>{effective > 0 ? '+' : ''}{effective}%</span></p>}
       </div>
       <div className="flex items-center gap-1.5 shrink-0">
         <button type="button" onClick={() => onChange(adj - 1)} disabled={disabled}
@@ -62,7 +67,7 @@ function AdjRow({
   );
 }
 
-export default function PriceEditor({ eventId, initialPct, initialStandardAdj = 0, initialResaleAdj = 0, initialBrokerAdj = 0 }: Props) {
+export default function PriceEditor({ eventId, initialPct, initialStandardAdj = 0, initialResaleAdj = 0, initialBrokerAdj = 0, initialBundleAdj = 5 }: Props) {
   const router = useRouter();
   const [isPending, startTransition] = useTransition();
   const [value, setValue] = useState(initialPct);
@@ -70,13 +75,15 @@ export default function PriceEditor({ eventId, initialPct, initialStandardAdj = 
   const [stdAdj, setStdAdj] = useState(initialStandardAdj);
   const [resaleAdj, setResaleAdj] = useState(initialResaleAdj);
   const [brokerAdj, setBrokerAdj] = useState(initialBrokerAdj);
+  const [bundleAdj, setBundleAdj] = useState(initialBundleAdj);
   const [saveState, setSaveState] = useState<SaveState>('idle');
   const successTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const isDirty = value !== initialPct
     || stdAdj !== initialStandardAdj
     || resaleAdj !== initialResaleAdj
-    || brokerAdj !== initialBrokerAdj;
+    || brokerAdj !== initialBrokerAdj
+    || bundleAdj !== initialBundleAdj;
 
   useEffect(() => { setInputVal(String(value)); }, [value]);
 
@@ -99,6 +106,7 @@ export default function PriceEditor({ eventId, initialPct, initialStandardAdj = 
           standardMarkupAdjustment: stdAdj,
           resaleMarkupAdjustment: resaleAdj,
           brokerMarkupAdjustment: brokerAdj,
+          bundleMarkupAdjustment: bundleAdj,
         } as Parameters<typeof updateEvent>[1], false);
         setSaveState('saved');
         router.refresh();
@@ -222,8 +230,22 @@ export default function PriceEditor({ eventId, initialPct, initialStandardAdj = 
             }}
             disabled={isPending}
           />
+          <div className="h-px bg-gray-200 my-1" />
+          <AdjRow
+            label="Bundle"
+            adj={bundleAdj}
+            defaultPct={value}
+            effectiveText={`Effective: piece's % ${bundleAdj >= 0 ? '+' : ''}${bundleAdj}%`}
+            onChange={(v) => {
+              setBundleAdj(v);
+              setSaveState("idle");
+            }}
+            disabled={isPending}
+          />
           <p className="text-[10px] text-gray-400 mt-1 leading-tight">
             Broker = listings tagged &ldquo;resale broker&rdquo; by scraper. If 0, falls back to Resale %.
+            Bundle = combined listings (side-by-side seats sold together): each piece is priced from its cost at its own
+            Standard / Fan / Broker markup, plus this extra.
           </p>
         </div>
 
