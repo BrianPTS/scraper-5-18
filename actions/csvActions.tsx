@@ -32,6 +32,7 @@ import { Event } from '../models/eventModel';
 import { SchedulerSettings } from '../models/schedulerModel';
 import { AutoDeleteSettings } from '../models/autoDeleteModel';
 import { ExclusionRules } from '../models/exclusionRulesModel';
+import { Order } from '../models/orderModel';
 import SyncService from '../lib/syncService';
 import { createErrorLog } from './errorLogActions';
 import { deleteExpiredEvents, getExpiredEventsStats, deletePassedEvents } from './autoDeleteActions';
@@ -77,6 +78,10 @@ interface CsvRow {
   // standard drop still inside its 30-min hold and must NOT be emitted
   // to the CSV. Cleared naturally after the hold expires.
   provisionalUntil?: Date | string | null;
+  // Internal-only. The markup % this row is priced at for its ticket type
+  // on its event (priceIncreasePercentage + the standard / resale / broker
+  // adjustment). Combined bundles price each component at its own markup.
+  markupPct?: number;
 }
 
 const csvColumns = [
@@ -371,6 +376,67 @@ export function applyCoverListingsExpansion(
 }
 
 // Load the per-event "combined-listings" enable set.
+// Default extra markup (percentage points) a bundle carries on top of each
+// component's own markup, when the event's rule doesn't set one.
+const COMBINED_DEFAULT_EXTRA_PCT = 5;
+
+// mapping_id -> bundle extra markup % for every event with combined-listings on.
+async function loadCombinedListingsSettings(mappingIds: string[]): Promise<Map<string, number>> {
+  const out = new Map<string, number>();
+  if (mappingIds.length === 0) return out;
+  try {
+    const events = await Event.find({ mapping_id: { $in: mappingIds } }, { _id: 1, mapping_id: 1 }).lean();
+    const byOid = new Map<string, string>();
+    for (const e of events as Array<{ _id: unknown; mapping_id: string }>) byOid.set(String(e._id), e.mapping_id);
+    if (byOid.size === 0) return out;
+    const rules = await ExclusionRules.find(
+      { eventId: { $in: [...byOid.keys()] }, isActive: true, 'combinedListings.enabled': true },
+      { eventId: 1, 'combinedListings.extraMarkupPct': 1 }
+    ).lean();
+    for (const rule of rules as Array<{ eventId: string; combinedListings?: { extraMarkupPct?: number } }>) {
+      const mid = byOid.get(String(rule.eventId));
+      if (!mid) continue;
+      const x = rule.combinedListings?.extraMarkupPct;
+      out.set(mid, typeof x === 'number' && Number.isFinite(x) ? x : COMBINED_DEFAULT_EXTRA_PCT);
+    }
+  } catch (error) {
+    console.error('Error loading combined-listings settings:', error);
+  }
+  return out;
+}
+
+// Seats already sold on the opted-in events, from synced orders (anything
+// not rejected/cancelled). A bundle may not include a listing that has sold,
+// that has any seat inside a sold order's seat range, or that was part of a
+// bundle that sold.
+export type SoldInfo = {
+  inventoryIds: Set<string>;
+  ranges: Map<string, Array<[number, number]>>; // "event|section|row" -> [low, high]
+};
+async function loadSoldForCombined(mappingIds: string[]): Promise<SoldInfo> {
+  const sold: SoldInfo = { inventoryIds: new Set(), ranges: new Map() };
+  if (mappingIds.length === 0) return sold;
+  try {
+    const orders = await Order.find(
+      { pos_event_id: { $in: mappingIds }, status: { $not: /reject|cancel|void|refund/i } },
+      { pos_event_id: 1, pos_inventory_id: 1, section: 1, row: 1, low_seat: 1, high_seat: 1 }
+    ).lean();
+    for (const o of orders as Array<Record<string, unknown>>) {
+      if (o.pos_inventory_id) sold.inventoryIds.add(String(o.pos_inventory_id));
+      const lo = Number(o.low_seat), hi = Number(o.high_seat);
+      if (o.section && o.row && o.low_seat != null && o.high_seat != null && Number.isFinite(lo) && Number.isFinite(hi)) {
+        const key = `${o.pos_event_id}|${o.section}|${o.row}`;
+        const arr = sold.ranges.get(key) || [];
+        arr.push([Math.min(lo, hi), Math.max(lo, hi)]);
+        sold.ranges.set(key, arr);
+      }
+    }
+  } catch (error) {
+    console.error('Error loading sold orders for combined-listings:', error);
+  }
+  return sold;
+}
+
 async function loadCombinedListingsEnabledSet(mappingIds: string[]): Promise<Set<string>> {
   if (mappingIds.length === 0) return new Set();
   try {
@@ -406,7 +472,6 @@ async function loadCombinedListingsEnabledSet(mappingIds: string[]): Promise<Set
 }
 
 const COMBINED_MAX_SEATS = 8;
-const COMBINED_COST_PREMIUM = 0.15; // 15% over taxed cost
 
 // Parse the comma-separated seat string on a CsvRow into a sorted array
 // of integer seat numbers. Non-numeric tokens are skipped. Returns []
@@ -450,39 +515,47 @@ export function deterministicCombinedId(componentIds: string[], combinedQty: num
 }
 
 // Build the synthetic combined listing for a run of contiguous components.
-// Priced at (Σ qty_i × taxed_cost_i) × 1.15 / combined_qty so a single
-// sale of the bundle recoups what every component cost us + 15%.
-// (Face price sits ~20% under taxed cost once fees are in, so pricing off
-// face sold most bundles below cost.) A run made only of STANDARD listings
-// is not bundled; at least one component must be resale.
-// custom_split is set to combinedQty (unsplittable), which then makes
-// the synthetic itself eligible for cover-listings if that's enabled.
-function buildCombinedFromComponents(components: CsvRow[]): CsvRow | null {
+// Priced from COST, never from list price: each component is marked up at
+// its own markup (the % its ticket type gets on this event, e.g. standard
+// 22%, broker 15%) plus the bundle's extra points, then averaged per seat:
+//   list/seat = Σ qty_i × taxed_cost_i × (1 + (markup_i + extra)/100) / combined_qty
+// A run made only of STANDARD listings is not bundled; at least one
+// component must be resale. custom_split is set to combinedQty
+// (unsplittable), which then makes the synthetic itself eligible for
+// cover-listings if that's enabled.
+export function buildCombinedFromComponents(components: CsvRow[], extraPct = COMBINED_DEFAULT_EXTRA_PCT): CsvRow | null {
   if (components.length < 2) return null;
   const combinedQty = components.reduce((s, c) => s + Number(c.quantity || 0), 0);
   if (combinedQty < 2 || combinedQty > COMBINED_MAX_SEATS) return null;
   if (components.every((c) => /STANDARD/i.test(c.tags || ''))) return null;
   let totalFace = 0;
   let totalCost = 0;
+  let totalPrice = 0;
   const seatNums: number[] = [];
-  const ids: string[] = [];
   for (const c of components) {
     const q = Number(c.quantity || 0);
     const fp = Number(c.face_price || 0);
     const tc = Number(c.taxed_cost || c.cost || 0);
     if (!Number.isFinite(tc) || tc <= 0) return null;
+    const m = Number(c.markupPct);
+    if (c.markupPct == null || !Number.isFinite(m)) return null; // unknown markup → don't guess a price
     totalFace += q * (Number.isFinite(fp) && fp > 0 ? fp : 0);
     totalCost += q * tc;
+    totalPrice += q * tc * (1 + (m + extraPct) / 100);
     for (const s of parseSeatNumbers(c.seats)) seatNums.push(s);
-    ids.push(String(c.inventory_id));
   }
   seatNums.sort((a, b) => a - b);
   const perSeatCost = Math.round((totalCost / combinedQty) * 100) / 100;
-  const listPrice = Math.round((totalCost * (1 + COMBINED_COST_PREMIUM) / combinedQty) * 100) / 100;
+  const listPrice = Math.round((totalPrice / combinedQty) * 100) / 100;
   const base = components[0];
   return {
     ...base,
-    inventory_id: deterministicCombinedId(ids, combinedQty) as unknown as CsvRow['inventory_id'],
+    // Id covers each component's id AND its seats, so any seat change in
+    // any component (part sold, seat added) gives the bundle a new id: the
+    // old bundle is delisted and a redesigned one listed in the same CSV.
+    inventory_id: deterministicCombinedId(
+      components.map((c) => `${c.inventory_id}:${c.seats}`), combinedQty,
+    ) as unknown as CsvRow['inventory_id'],
     quantity: combinedQty,
     seats: seatNums.join(','),
     custom_split: String(combinedQty),
@@ -491,6 +564,7 @@ function buildCombinedFromComponents(components: CsvRow[]): CsvRow | null {
     face_price: Math.round((totalFace / combinedQty) * 100) / 100,
     taxed_cost: perSeatCost,
     cost: perSeatCost,
+    markupPct: undefined,
   };
 }
 
@@ -520,17 +594,24 @@ function enumerateContiguousRuns(sorted: { row: CsvRow; seats: number[] }[]): Cs
 
 // Apply combined-listings expansion to records. Groups eligible records
 // by (event_id, section, row), sorts each group by min seat number,
-// enumerates contiguous sub-runs of 2+, and appends a synthetic
-// combined listing per run. Originals stay in place unchanged.
+// enumerates contiguous sub-runs of 2+, and appends a synthetic combined
+// listing per run. Originals stay in place unchanged.
+//
+// Sold seats: a listing that has sold (its id is on an order), that has a
+// seat inside a sold order's seat range, or that belonged to a bundle that
+// sold, is left out of every bundle. Bundles are rebuilt from scratch each
+// CSV, so the bundles that held it disappear and the listings still for
+// sale around it are re-bundled into new ones (new ids).
 export function applyCombinedListingsExpansion(
   records: CsvRow[],
-  enabledMappingIds: Set<string>,
-): { records: CsvRow[]; added: number } {
-  if (enabledMappingIds.size === 0) return { records, added: 0 };
+  settings: Map<string, number>, // mapping_id -> bundle extra markup %
+  sold: SoldInfo = { inventoryIds: new Set(), ranges: new Map() },
+): { records: CsvRow[]; added: number; blockedComponents: number } {
+  if (settings.size === 0) return { records, added: 0, blockedComponents: 0 };
   type Item = { row: CsvRow; seats: number[] };
   const groups = new Map<string, Item[]>();
   for (const r of records) {
-    if (!enabledMappingIds.has(r.event_id)) continue;
+    if (!settings.has(r.event_id)) continue;
     const seats = parseSeatNumbers(r.seats);
     if (seats.length === 0 || !isOwnRunContiguous(seats)) continue;
     const key = `${r.event_id}|${r.section}|${r.row}`;
@@ -541,20 +622,42 @@ export function applyCombinedListingsExpansion(
 
   const out: CsvRow[] = [...records];
   let added = 0;
+  let blockedComponents = 0;
   const emitted = new Set<string>();
-  for (const items of groups.values()) {
-    items.sort((a, b) => a.seats[0] - b.seats[0]);
+  for (const [key, all] of groups) {
+    const extraPct = settings.get(all[0].row.event_id) ?? COMBINED_DEFAULT_EXTRA_PCT;
+    all.sort((a, b) => a.seats[0] - b.seats[0]);
+
+    // A bundle that sold takes its components with it.
+    const soldIds = new Set<string>();
+    if (sold.inventoryIds.size > 0) {
+      for (const run of enumerateContiguousRuns(all)) {
+        const b = buildCombinedFromComponents(run, extraPct);
+        if (b && sold.inventoryIds.has(String(b.inventory_id))) {
+          for (const c of run) soldIds.add(String(c.inventory_id));
+        }
+      }
+    }
+    const ranges = sold.ranges.get(key) || [];
+    const items = all.filter((it) => {
+      const id = String(it.row.inventory_id);
+      const hit = sold.inventoryIds.has(id) || soldIds.has(id) ||
+        ranges.some(([lo, hi]) => it.seats.some((n) => n >= lo && n <= hi));
+      if (hit) blockedComponents++;
+      return !hit;
+    });
+
     for (const run of enumerateContiguousRuns(items)) {
-      const synth = buildCombinedFromComponents(run);
+      const synth = buildCombinedFromComponents(run, extraPct);
       if (!synth) continue;
       const idKey = String(synth.inventory_id);
-      if (emitted.has(idKey)) continue;
+      if (emitted.has(idKey) || sold.inventoryIds.has(idKey)) continue;
       emitted.add(idKey);
       out.push(synth);
       added++;
     }
   }
-  return { records: out, added };
+  return { records: out, added, blockedComponents };
 }
 
 // Rank a row label from front to back based on the label itself.
@@ -1255,17 +1358,20 @@ export async function generateInventoryCsv(eventUpdateFilterMinutes: number = 0)
       // Combined-listings expansion: fires for events opted in via
       // ExclusionRules.combinedListings.enabled=true. Within (event,
       // section, row), for every contiguous seat run of 2+ listings,
-      // appends a synthetic bundle listing priced at taxed cost × 1.15 /
-      // combined_qty (runs of only STANDARD listings are skipped). Synthetic ids are derived from the sorted
-      // component ids, so any component change on the next scrape drops
-      // the synthetic. Runs before cover-listings so a synthetic bundle
+      // appends a synthetic bundle listing priced from cost: each component
+      // at its own ticket-type markup plus the bundle's extra points. Runs of
+      // only STANDARD listings are skipped. Sold seats (synced orders) are
+      // kept out, and bundle ids cover each component's id and seats, so any
+      // sale or seat change delists the old bundle and lists a rebuilt one. Runs before cover-listings so a synthetic bundle
       // can then be cover-expanded.
-      const combinedEnabled = await loadCombinedListingsEnabledSet(eventMappingIds);
-      if (combinedEnabled.size > 0) {
+      const combinedSettings = await loadCombinedListingsSettings(eventMappingIds);
+      if (combinedSettings.size > 0) {
         const beforeCmb = filteredRecords.length;
-        const { records: withCombined, added } = applyCombinedListingsExpansion(filteredRecords, combinedEnabled);
+        const soldForCombined = await loadSoldForCombined([...combinedSettings.keys()]);
+        const { records: withCombined, added, blockedComponents } =
+          applyCombinedListingsExpansion(filteredRecords, combinedSettings, soldForCombined);
         filteredRecords = withCombined;
-        console.log(`[CSV] Combined-listings expansion: ${combinedEnabled.size} events opted in, added ${added} synthetic bundles to ${beforeCmb} originals`);
+        console.log(`[CSV] Combined-listings expansion: ${combinedSettings.size} events opted in, added ${added} synthetic bundles to ${beforeCmb} originals (${blockedComponents} sold listings kept out of bundles)`);
       }
 
       // Cover-listings expansion: fires for events opted in via
@@ -1563,6 +1669,7 @@ async function processBatch(batch: ConsecutiveGroupDocument[]): Promise<CsvRow[]
       shown_quantity: inventory?.shown_quantity || undefined,
       passthrough: inventory?.passthrough || "",
       rowRank: (inventory as unknown as { rowRank?: number | null })?.rowRank ?? null,
+      markupPct: defaultPct + adj,
       provisionalUntil: (inventory as unknown as { provisionalUntil?: Date | string | null })?.provisionalUntil ?? null,
     } as CsvRow;
   });
