@@ -433,7 +433,7 @@ async function loadSoldForCombined(mappingIds: string[]): Promise<SoldInfo> {
   try {
     const orders = await Order.find(
       { pos_event_id: { $in: mappingIds }, status: { $not: /reject|cancel|void|refund/i } },
-      { pos_event_id: 1, pos_inventory_id: 1, section: 1, row: 1, low_seat: 1, high_seat: 1 }
+      { pos_event_id: 1, pos_inventory_id: 1, section: 1, row: 1, low_seat: 1, high_seat: 1, inventory_tags: 1 }
     ).lean();
     for (const o of orders as unknown as Array<Record<string, unknown>>) {
       if (o.pos_inventory_id) sold.inventoryIds.add(String(o.pos_inventory_id));
@@ -444,7 +444,7 @@ async function loadSoldForCombined(mappingIds: string[]): Promise<SoldInfo> {
         const arr = sold.ranges.get(key) || [];
         arr.push(range);
         sold.ranges.set(key, arr);
-        if (COMBINED_ID_RE.test(String(o.pos_inventory_id || ''))) {
+        if (COMBINED_ID_RE.test(String(o.pos_inventory_id || '')) || /^BND\b/i.test(String(o.inventory_tags || ''))) {
           const b = sold.bundleRanges!.get(key) || [];
           b.push(range);
           sold.bundleRanges!.set(key, b);
@@ -581,11 +581,29 @@ function buildCombinedFromComponents(components: CsvRow[], extraPct = COMBINED_D
     custom_split: String(combinedQty),
     split_type: 'CUSTOM',
     list_price: listPrice,
+    tags: bundleTag(components),
     face_price: Math.round((totalFace / combinedQty) * 100) / 100,
     taxed_cost: perSeatCost,
     cost: perSeatCost,
     markupPct: undefined,
   };
+}
+
+// Tags column for a bundle: "BND" plus one letter per piece in seat order,
+// S = standard, F = fan resale, B = broker resale. E.g. seats 5-6 broker +
+// 7-8 standard -> "BND B+S".
+function pieceLetter(tags: string | undefined): string {
+  const t = (tags || '').toUpperCase();
+  if (t.includes('BROKER')) return 'B';
+  if (t.includes('STANDARD')) return 'S';
+  if (t.includes('FAN') || t.includes('RESALE')) return 'F';
+  return '?';
+}
+function bundleTag(components: CsvRow[]): string {
+  const ordered = [...components].sort(
+    (a, b) => (parseSeatNumbers(a.seats)[0] ?? 0) - (parseSeatNumbers(b.seats)[0] ?? 0),
+  );
+  return `BND ${ordered.map((c) => pieceLetter(c.tags)).join('+')}`;
 }
 
 // Enumerate every contiguous k-way sub-run (k >= 2) of the given
