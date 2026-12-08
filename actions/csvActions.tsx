@@ -582,6 +582,7 @@ function buildCombinedFromComponents(components: CsvRow[], extraPct = COMBINED_D
     split_type: 'CUSTOM',
     list_price: listPrice,
     tags: bundleTag(components),
+    internal_notes: [base.internal_notes, bundleNote(components)].filter(Boolean).join(' '),
     face_price: Math.round((totalFace / combinedQty) * 100) / 100,
     taxed_cost: perSeatCost,
     cost: perSeatCost,
@@ -604,6 +605,23 @@ function bundleTag(components: CsvRow[]): string {
     (a, b) => (parseSeatNumbers(a.seats)[0] ?? 0) - (parseSeatNumbers(b.seats)[0] ?? 0),
   );
   return `BND ${ordered.map((c) => pieceLetter(c.tags)).join('+')}`;
+}
+
+// internal_notes for a bundle: which piece is which, with its seats, in
+// seat order, so whoever buys a sold bundle knows what to buy where.
+// E.g. broker 3-4 + fan 5-6 + standard 7 -> "BND B 3-4 | F 5-6 | S 7".
+// Appended after the event's normal notes (-tnow -tmplus ...).
+function seatLabel(seats: number[]): string {
+  if (seats.length === 0) return '?';
+  const contiguous = seats.every((s, i) => i === 0 || s === seats[i - 1] + 1);
+  if (seats.length === 1) return String(seats[0]);
+  return contiguous ? `${seats[0]}-${seats[seats.length - 1]}` : seats.join(',');
+}
+function bundleNote(components: CsvRow[]): string {
+  const ordered = components
+    .map((c) => ({ c, seats: parseSeatNumbers(c.seats).sort((x, y) => x - y) }))
+    .sort((a, b) => (a.seats[0] ?? 0) - (b.seats[0] ?? 0));
+  return `BND ${ordered.map(({ c, seats }) => `${pieceLetter(c.tags)} ${seatLabel(seats)}`).join(' | ')}`;
 }
 
 // Enumerate every contiguous k-way sub-run (k >= 2) of the given
