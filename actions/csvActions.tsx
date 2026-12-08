@@ -582,7 +582,6 @@ function buildCombinedFromComponents(components: CsvRow[], extraPct = COMBINED_D
     split_type: 'CUSTOM',
     list_price: listPrice,
     tags: bundleTag(components),
-    internal_notes: [base.internal_notes, bundleNote(components)].filter(Boolean).join(' '),
     face_price: Math.round((totalFace / combinedQty) * 100) / 100,
     taxed_cost: perSeatCost,
     cost: perSeatCost,
@@ -590,9 +589,13 @@ function buildCombinedFromComponents(components: CsvRow[], extraPct = COMBINED_D
   };
 }
 
-// Tags column for a bundle: "BND" plus one letter per piece in seat order,
-// S = standard, F = fan resale, B = broker resale. E.g. seats 5-6 broker +
-// 7-8 standard -> "BND B+S".
+// Tags column for a bundle (where single listings say STANDARD / RESALE FAN /
+// RESALE BROKER): "BND" then one token per piece in seat order, its type
+// letter glued to its seats. S = standard, F = fan resale, B = broker resale.
+// E.g. broker 3-4 + fan 5-6 + standard 7 -> "BND B3-4 F5-6 S7". Each piece is
+// one space-free token so it survives the POS splitting tags on spaces; seats
+// that aren't consecutive (odd/even rows) are joined with "/" ("B101/103").
+// "BND" stays first: sold bundles are recognised by it (loadSoldForCombined).
 function pieceLetter(tags: string | undefined): string {
   const t = (tags || '').toUpperCase();
   if (t.includes('BROKER')) return 'B';
@@ -600,28 +603,17 @@ function pieceLetter(tags: string | undefined): string {
   if (t.includes('FAN') || t.includes('RESALE')) return 'F';
   return '?';
 }
-function bundleTag(components: CsvRow[]): string {
-  const ordered = [...components].sort(
-    (a, b) => (parseSeatNumbers(a.seats)[0] ?? 0) - (parseSeatNumbers(b.seats)[0] ?? 0),
-  );
-  return `BND ${ordered.map((c) => pieceLetter(c.tags)).join('+')}`;
-}
-
-// internal_notes for a bundle: which piece is which, with its seats, in
-// seat order, so whoever buys a sold bundle knows what to buy where.
-// E.g. broker 3-4 + fan 5-6 + standard 7 -> "BND B 3-4 | F 5-6 | S 7".
-// Appended after the event's normal notes (-tnow -tmplus ...).
 function seatLabel(seats: number[]): string {
   if (seats.length === 0) return '?';
-  const contiguous = seats.every((s, i) => i === 0 || s === seats[i - 1] + 1);
   if (seats.length === 1) return String(seats[0]);
-  return contiguous ? `${seats[0]}-${seats[seats.length - 1]}` : seats.join(',');
+  const contiguous = seats.every((s, i) => i === 0 || s === seats[i - 1] + 1);
+  return contiguous ? `${seats[0]}-${seats[seats.length - 1]}` : seats.join('/');
 }
-function bundleNote(components: CsvRow[]): string {
+function bundleTag(components: CsvRow[]): string {
   const ordered = components
-    .map((c) => ({ c, seats: parseSeatNumbers(c.seats).sort((x, y) => x - y) }))
+    .map((c) => ({ c, seats: parseSeatNumbers(c.seats) }))
     .sort((a, b) => (a.seats[0] ?? 0) - (b.seats[0] ?? 0));
-  return `BND ${ordered.map(({ c, seats }) => `${pieceLetter(c.tags)} ${seatLabel(seats)}`).join(' | ')}`;
+  return `BND ${ordered.map(({ c, seats }) => `${pieceLetter(c.tags)}${seatLabel(seats)}`).join(' ')}`;
 }
 
 // Enumerate every contiguous k-way sub-run (k >= 2) of the given
